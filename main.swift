@@ -1,181 +1,192 @@
-// Uyanik: menü çubuğundan Mac'i uyanık tutar, VPN koparsa haber verir.
-// VPN profillerine ve sistem uyku ayarına (pmset) dokunmaz; uygulama kapanınca her şey eski haline döner.
+// StayUp: keeps the Mac awake from the menu bar and warns when the VPN drops.
+// It never touches VPN profiles or the system sleep settings (pmset); quitting restores normal behaviour.
 import AppKit
 import IOKit.ps
 import IOKit.pwr_mgt
 import ServiceManagement
 import UserNotifications
 
-// MARK: - Durum okuma
+// MARK: - Reading system state
 
-/// IPv4 adresi olan tünel arayüzleri. macOS'in kendi utun'larında yalnız IPv6 olur, o yüzden sayılmazlar.
-func vpnTunelleri() -> Set<String> {
-    var bulunan = Set<String>()
-    var ilk: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&ilk) == 0 else { return bulunan }
-    defer { freeifaddrs(ilk) }
-    var sira = ilk
-    while let a = sira {
-        let ad = String(cString: a.pointee.ifa_name)
-        let ipv4 = a.pointee.ifa_addr?.pointee.sa_family == UInt8(AF_INET)
-        let acik = a.pointee.ifa_flags & UInt32(IFF_UP) != 0
-        if ipv4, acik, ["utun", "tun", "tap", "ppp"].contains(where: ad.hasPrefix) { bulunan.insert(ad) }
-        sira = a.pointee.ifa_next
+/// Tunnel interfaces that have an IPv4 address. macOS's own utun interfaces only carry IPv6, so they are not counted.
+func vpnTunnels() -> Set<String> {
+    var found = Set<String>()
+    var first: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&first) == 0 else { return found }
+    defer { freeifaddrs(first) }
+    var cursor = first
+    while let entry = cursor {
+        let name = String(cString: entry.pointee.ifa_name)
+        let isIPv4 = entry.pointee.ifa_addr?.pointee.sa_family == UInt8(AF_INET)
+        let isUp = entry.pointee.ifa_flags & UInt32(IFF_UP) != 0
+        if isIPv4, isUp, ["utun", "tun", "tap", "ppp"].contains(where: name.hasPrefix) { found.insert(name) }
+        cursor = entry.pointee.ifa_next
     }
-    return bulunan
+    return found
 }
 
-func prizde() -> Bool {
-    let bilgi = IOPSCopyPowerSourcesInfo().takeRetainedValue()
-    return IOPSGetProvidingPowerSourceType(bilgi)?.takeUnretainedValue() as String? == kIOPMACPowerKey
+func isOnACPower() -> Bool {
+    let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
+    return IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? == kIOPMACPowerKey
 }
 
-// Terminalden bakmak için: Uyanik --durum
-if CommandLine.arguments.contains("--durum") {
-    let t = vpnTunelleri().sorted()
-    print("VPN: \(t.isEmpty ? "bağlı değil" : "bağlı (\(t.joined(separator: ", ")))")")
-    print("Güç: \(prizde() ? "priz" : "pil")")
+// MARK: - Command line
+
+if CommandLine.arguments.contains("--status") {
+    let tunnels = vpnTunnels().sorted()
+    print("VPN: \(tunnels.isEmpty ? "not connected" : "connected (\(tunnels.joined(separator: ", ")))")")
+    print("Power: \(isOnACPower() ? "AC" : "battery")")
     exit(0)
 }
 
-// Girişte başlatmayı terminalden açmak için: Uyanik --giriste-baslat
-if CommandLine.arguments.contains("--giriste-baslat") {
-    do { try SMAppService.mainApp.register() } catch { print("Açılamadı: \(error.localizedDescription)") }
-    print("Girişte başlat: \(SMAppService.mainApp.status == .enabled ? "açık" : "kapalı")")
+if CommandLine.arguments.contains("--enable-login") {
+    do { try SMAppService.mainApp.register() } catch { print("Failed: \(error.localizedDescription)") }
+    print("Start at login: \(SMAppService.mainApp.status == .enabled ? "on" : "off")")
     exit(0)
 }
 
-// MARK: - Uygulama
+// MARK: - App
 
-final class Uygulama: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
-    private let ayar = UserDefaults.standard
-    private let simge = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let vpnSatiri = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let uykuSatiri = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let girisSatiri = NSMenuItem(title: "Mac açılınca başlat", action: #selector(girisDegistir), keyEquivalent: "")
-    private var secenekler: [String: NSMenuItem] = [:]
-
-    private var kilit: IOPMAssertionID?      // doluysa Mac'i uyanık tutuyoruz
-    private var tunelSayisi = 0              // en son kabul edilen VPN sayısı
-    private var eksikOkuma = 0               // art arda kaç okumada VPN eksik göründü
-
-    func applicationDidFinishLaunching(_ n: Notification) {
-        // Pil varsayılan olarak kapalı: kapak açık unutulursa pil bitmesin.
-        ayar.register(defaults: ["uyanik": true, "pilde": false, "vpnUyari": true])
-        tunelSayisi = vpnTunelleri().count
-        menuyuKur()
-        let merkez = UNUserNotificationCenter.current()
-        merkez.delegate = self
-        merkez.requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        let sayac = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.kontrol() }
-        RunLoop.main.add(sayac, forMode: .common)   // menü açıkken de çalışsın
-        kontrol()
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
+    private enum Key {
+        static let keepAwake = "keepAwake"
+        static let onBattery = "keepAwakeOnBattery"
+        static let vpnAlert = "vpnAlert"
     }
 
-    func applicationWillTerminate(_ n: Notification) { birak() }
+    private let defaults = UserDefaults.standard
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let vpnRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let sleepRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let loginRow = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    private var optionRows: [String: NSMenuItem] = [:]
 
-    // MARK: Menü
+    private var assertion: IOPMAssertionID?   // set while we are keeping the Mac awake
+    private var tunnelCount = 0               // last accepted number of VPN tunnels
+    private var missedChecks = 0              // consecutive checks with fewer tunnels than that
 
-    private func menuyuKur() {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Battery is off by default so a lid left open does not drain it.
+        defaults.register(defaults: [Key.keepAwake: true, Key.onBattery: false, Key.vpnAlert: true])
+        tunnelCount = vpnTunnels().count
+        buildMenu()
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.check() }
+        RunLoop.main.add(timer, forMode: .common)   // keep running while the menu is open
+        check()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { allowSleep() }
+
+    // MARK: Menu
+
+    private func buildMenu() {
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        for s in [vpnSatiri, uykuSatiri] { s.isEnabled = false; menu.addItem(s) }
+        for row in [vpnRow, sleepRow] { row.isEnabled = false; menu.addItem(row) }
         menu.addItem(.separator())
-        for (anahtar, baslik) in [("uyanik", "Mac'i uyanık tut"),
-                                  ("pilde", "Pilde de uyanık tut"),
-                                  ("vpnUyari", "VPN koparsa haber ver")] {
-            let m = NSMenuItem(title: baslik, action: #selector(degistir(_:)), keyEquivalent: "")
-            m.target = self
-            m.representedObject = anahtar
-            secenekler[anahtar] = m
-            menu.addItem(m)
+        for (key, title) in [(Key.keepAwake, "Keep Mac Awake"),
+                             (Key.onBattery, "Also on Battery"),
+                             (Key.vpnAlert, "Alert When VPN Drops")] {
+            let row = NSMenuItem(title: title, action: #selector(toggleOption(_:)), keyEquivalent: "")
+            row.target = self
+            row.representedObject = key
+            optionRows[key] = row
+            menu.addItem(row)
         }
-        girisSatiri.target = self
-        menu.addItem(girisSatiri)
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Çık", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        simge.menu = menu
+        loginRow.target = self
+        menu.addItem(loginRow)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit StayUp", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        kontrol()
-        girisSatiri.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        check()
+        loginRow.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
-    @objc private func degistir(_ m: NSMenuItem) {
-        guard let anahtar = m.representedObject as? String else { return }
-        ayar.set(!ayar.bool(forKey: anahtar), forKey: anahtar)
-        kontrol()
+    @objc private func toggleOption(_ row: NSMenuItem) {
+        guard let key = row.representedObject as? String else { return }
+        defaults.set(!defaults.bool(forKey: key), forKey: key)
+        check()
     }
 
-    @objc private func girisDegistir() {
-        let servis = SMAppService.mainApp
-        do { if servis.status == .enabled { try servis.unregister() } else { try servis.register() } }
+    @objc private func toggleLogin() {
+        let service = SMAppService.mainApp
+        do { if service.status == .enabled { try service.unregister() } else { try service.register() } }
         catch { NSAlert(error: error).runModal() }
-        // Kullanıcı Sistem Ayarları'nda kapattıysa yalnız oradan açılabilir.
-        if servis.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        // If the user turned it off in System Settings, it can only be turned back on there.
+        if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
     }
 
-    // MARK: 5 saniyede bir çalışan kontrol
+    // MARK: Runs every 5 seconds
 
-    private func kontrol() {
-        if ayar.bool(forKey: "uyanik") && (prizde() || ayar.bool(forKey: "pilde")) { tut() } else { birak() }
-        let sayi = vpnTunelleri().count
-        vpnKontrol(sayi)
-        ekraniGuncelle(vpnVar: sayi > 0)
+    private func check() {
+        if defaults.bool(forKey: Key.keepAwake) && (isOnACPower() || defaults.bool(forKey: Key.onBattery)) {
+            preventSleep()
+        } else {
+            allowSleep()
+        }
+        let count = vpnTunnels().count
+        checkVPN(count)
+        updateUI(vpnConnected: count > 0)
     }
 
-    private func vpnKontrol(_ sayi: Int) {
-        guard sayi < tunelSayisi else { tunelSayisi = sayi; eksikOkuma = 0; return }
-        // Kısa kesintide boşuna uyarmamak için üç okuma (yaklaşık 10-15 sn) üst üste eksik olmalı.
-        eksikOkuma += 1
-        guard eksikOkuma >= 3 else { return }
-        tunelSayisi = sayi
-        eksikOkuma = 0
-        guard ayar.bool(forKey: "vpnUyari") else { return }
-        let icerik = UNMutableNotificationContent()
-        icerik.title = "VPN koptu"
-        icerik.body = "Tunnelblick'ten yeniden bağlan."
-        icerik.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "vpn", content: icerik, trigger: nil))
+    private func checkVPN(_ count: Int) {
+        guard count < tunnelCount else { tunnelCount = count; missedChecks = 0; return }
+        // Require three misses in a row (about 10-15 seconds) so short interruptions stay silent.
+        missedChecks += 1
+        guard missedChecks >= 3 else { return }
+        tunnelCount = count
+        missedChecks = 0
+        guard defaults.bool(forKey: Key.vpnAlert) else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "VPN disconnected"
+        content.body = "Reconnect from your VPN app."
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "vpn", content: content, trigger: nil))
     }
 
-    // Sistem uykusunu engeller; ekran yine kapanır, kapak kapanınca Mac yine uyur.
-    private func tut() {
-        guard kilit == nil else { return }
+    // Blocks idle system sleep only: the display still turns off and closing the lid still sleeps the Mac.
+    private func preventSleep() {
+        guard assertion == nil else { return }
         var id = IOPMAssertionID(0)
-        let sonuc = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
-                                                IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                                "Uyanik: Mac uyanık tutuluyor" as CFString, &id)
-        if sonuc == kIOReturnSuccess { kilit = id }
+        let result = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                                 "StayUp is keeping the Mac awake" as CFString, &id)
+        if result == kIOReturnSuccess { assertion = id }
     }
 
-    private func birak() {
-        if let id = kilit { IOPMAssertionRelease(id) }
-        kilit = nil
+    private func allowSleep() {
+        if let id = assertion { IOPMAssertionRelease(id) }
+        assertion = nil
     }
 
-    private func ekraniGuncelle(vpnVar: Bool) {
-        vpnSatiri.title = vpnVar ? "VPN: bağlı" : "VPN: bağlı değil"
-        uykuSatiri.title = kilit != nil ? "Mac uyumayacak"
-            : ayar.bool(forKey: "uyanik") ? "Pilde: Mac uyuyabilir" : "Mac uyuyabilir"
-        for (anahtar, m) in secenekler { m.state = ayar.bool(forKey: anahtar) ? .on : .off }
-        secenekler["pilde"]?.isEnabled = ayar.bool(forKey: "uyanik")
-        // Dolu fincan: uyanık tutuluyor. Boş fincan: Mac uyuyabilir.
-        simge.button?.image = NSImage(systemSymbolName: kilit != nil ? "cup.and.saucer.fill" : "cup.and.saucer",
-                                      accessibilityDescription: uykuSatiri.title)
-        simge.button?.toolTip = "\(uykuSatiri.title) · \(vpnSatiri.title)"
+    private func updateUI(vpnConnected: Bool) {
+        vpnRow.title = vpnConnected ? "VPN: Connected" : "VPN: Not Connected"
+        sleepRow.title = assertion != nil ? "Mac will stay awake"
+            : defaults.bool(forKey: Key.keepAwake) ? "On battery: Mac can sleep" : "Mac can sleep"
+        for (key, row) in optionRows { row.state = defaults.bool(forKey: key) ? .on : .off }
+        optionRows[Key.onBattery]?.isEnabled = defaults.bool(forKey: Key.keepAwake)
+        // Filled cup: staying awake. Empty cup: the Mac can sleep.
+        statusItem.button?.image = NSImage(systemSymbolName: assertion != nil ? "cup.and.saucer.fill" : "cup.and.saucer",
+                                           accessibilityDescription: sleepRow.title)
+        statusItem.button?.toolTip = "\(sleepRow.title) · \(vpnRow.title)"
     }
 
-    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
-                                withCompletionHandler tamam: @escaping (UNNotificationPresentationOptions) -> Void) {
-        tamam([.banner, .sound])
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
     }
 }
 
 let app = NSApplication.shared
-let uygulama = Uygulama()
-app.delegate = uygulama
-app.setActivationPolicy(.accessory)   // Dock'ta görünmesin
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)   // no Dock icon
 app.run()

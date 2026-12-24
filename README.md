@@ -1,33 +1,33 @@
-# Uyanık
+# StayUp for Mac
 
-macOS menü çubuğu uygulaması. Mac'i uyanık tutar, VPN koparsa bildirim gönderir.
+A small macOS menu bar app that keeps your Mac awake and warns you when your VPN drops.
 
-- **Uyanık tutma:** Prizdeyken Mac uyumaz. Pilde de uyanık kalması menüden açılır. Ekran yine kapanır, kapak kapanınca Mac yine uyur.
-- **VPN takibi:** Bağlantı 10-15 saniye boyunca yoksa haber verir. VPN'i sen kesersen de uyarır. Yeniden bağlanmaz.
-- **Mac açılınca başlatma:** Menüden açılıp kapatılır.
+- **Keep awake:** The Mac does not sleep while plugged in. You can turn this on for battery too. The display still turns off, and closing the lid still puts the Mac to sleep.
+- **VPN alert:** Sends a notification when the VPN has been gone for 10-15 seconds, including when you disconnect it yourself. It does not reconnect for you.
+- **Start at login:** Turn it on or off from the menu.
 
-VPN profillerine ve sistemin uyku ayarına dokunmaz. "Çık" deyince Mac normal uyku düzenine döner.
+StayUp does not change your VPN profiles or system sleep settings. Quit it and the Mac sleeps as usual.
 
-## Kurulum
+## Install
 
-macOS 13 veya üstü ve Xcode Command Line Tools (`xcode-select --install`) gerekir.
+Requires macOS 13 or later and the Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
-git clone https://github.com/erenhuseyin/uyanik.git
-cd uyanik
-bash derle.sh
-open Uyanik.app
+git clone https://github.com/erenhuseyin/stayup-for-mac.git
+cd stayup-for-mac
+bash build.sh
+open StayUp.app
 ```
 
-Uyarıları görmek için ilk açılışta bildirim iznini ver.
+Allow notifications on first launch to receive VPN alerts.
 
-## Simge
+## Menu bar icon
 
-- Dolu fincan: Mac uyumayacak
-- Boş fincan: Mac uyuyabilir
+- Filled cup: the Mac will stay awake
+- Empty cup: the Mac can sleep
 
-VPN ve güç durumunu terminalden görmek için:
+To check VPN and power status from the terminal:
 
 ```bash
-./Uyanik.app/Contents/MacOS/Uyanik --durum
+./StayUp.app/Contents/MacOS/StayUp --status
 ```
